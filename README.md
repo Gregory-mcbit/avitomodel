@@ -1,114 +1,86 @@
-# README
+# Russian Word Segmentation with ruBERT
 
-## Задача
+A token-classification pipeline for restoring spaces in Russian text after whitespace has been removed.
 
-Проект решает задачу сегментации слов в русском тексте: восстановление позиций пробелов в строках, где они были удалены.  
-Формулировка задачи: для каждого символа в строке модель должна определить, ставить ли пробел после него (бинарная классификация на уровне символов).
+Given an input such as:
 
-Пример:
-вход:  “книгавхорошемсостоянии”
-выход: [5, 8, 13] → “книга в хорошем состоянии”
+```text
+книгавхорошемсостоянии
+```
 
+the model predicts the character positions after which spaces should be inserted and reconstructs the original phrase:
 
----
+```text
+книга в хорошем состоянии
+```
 
-## Данные
+## Problem formulation
 
-Используется датасет **Russian-PD (Public Domain Books)**. Причины выбора:
-- открытая лицензия и наличие больших корпусов русского текста;
-- разнообразие текстов (книги, публицистика), что позволяет модели учить естественные языковые конструкции;
-- наличие parquet-версии → удобная загрузка через Hugging Face Datasets без зависимостей от устаревших dataset-скриптов.
+The task is treated as binary classification over the input character sequence:
 
-Для обучения используется ограниченный поднабор (из 1–2 parquet-файлов). Этого достаточно для дообучения модели, при этом не перегружается память Colab.
+- `0` — do not insert a space after the current character;
+- `1` — insert a space after the current character.
 
-Каждая строка превращается в обучающий пример:
-- вход: строка без пробелов;
-- метки: последовательность 0/1, где 1 означает наличие пробела после текущего символа.
+Because positive labels are much less frequent than negative labels, accuracy alone is not representative. The training pipeline evaluates precision, recall, and F1 and applies a weighted cross-entropy loss to give additional weight to whitespace positions.
 
----
+## Dataset
 
-## Модель
+Training examples are generated from the open [Russian-PD](https://huggingface.co/datasets/PleIAs/Russian-PD) corpus:
 
-Базовая модель — **cointegrated/rubert-tiny**.  
-Архитектура: упрощённый BERT, дообученный на русском корпусе.  
-Количество параметров ≈ 28M.  
-Преимущества:
-- быстрая тренировка на ограниченных ресурсах;
-- поддержка кириллицы из коробки;
-- достаточная выразительность для задачи бинарной классификации на уровне токенов.
+1. Source text is split into shorter segments.
+2. Whitespace is removed to create the model input.
+3. Character-level labels preserve the original whitespace positions.
+4. Examples are shuffled and split into training and validation sets.
 
-Выход: `BertForTokenClassification(num_labels=2)`.  
-Классификатор инициализируется случайно и обучается с нуля.
+The current script loads 1,997 source rows from one Russian-PD Parquet shard before generating training examples.
 
----
+## Model and training
 
-## Метрики
+- **Base model:** `cointegrated/rubert-tiny`
+- **Task head:** `BertForTokenClassification` with two labels
+- **Frameworks:** PyTorch and Hugging Face Transformers
+- **Maximum sequence length:** 256
+- **Training epochs:** 3
+- **Training batch size:** 128
+- **Learning rate:** `3e-5`
+- **Class weights:** `[1.0, 3.0]`
+- **Precision mode:** BF16
 
-Основная метрика — **F1-score** по предсказанным позициям пробелов.  
-- Accuracy малоинформативна из-за сильного дисбаланса классов (пробелов намного меньше, чем «не пробелов»).  
-- Precision и Recall анализируются отдельно, чтобы понять баланс модели.  
+After training, the script searches a grid of logit thresholds and selects the threshold with the highest validation F1. The selected value is written to `spacer_model/threshold.json` together with the saved model.
 
-Используется взвешенный loss (`CrossEntropyLoss` с весами `[1.0, 3.0]`), чтобы компенсировать дисбаланс и увеличить Recall.
+## Repository structure
 
----
+```text
+train.py              Data preparation, training, evaluation, and threshold search
+predict.py            Minimal inference example
+spacer_model/         Saved training artifacts and checkpoint
+dataset_1937770_3.txt Additional local text sample
+```
 
-## Подготовка данных
+## Installation
 
-- Загружается несколько parquet-файлов с Hugging Face Hub.  
-- Берётся фиксированное количество строк.  
-- Строки разбиваются на предложения для генерации большего числа примеров.  
-- На основе строк строятся пары (вход, метки).
+```bash
+git clone https://github.com/Gregory-mcbit/avitomodel.git
+cd avitomodel
 
----
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
 
-## Обучение
+pip install torch transformers datasets scikit-learn numpy accelerate
+```
 
-Фреймворк: PyTorch + Hugging Face Transformers.  
-Тренировка организована через `Trainer`, с переопределением функции потерь для поддержки весов классов.  
+## Training
 
-### Параметры обучения:
-- `batch_size(train)=128` — большие батчи позволяют загрузить GPU A100 без лишнего простоя;
-- `max_length=256` — модель видит длинные последовательности, полезно для контекста;
-- `learning_rate=3e-5` — уменьшено относительно стандартного 5e-5, чтобы стабилизировать обучение при больших батчах;
-- `num_train_epochs=3` — оптимум между временем обучения и качеством;
-- `weight_decay=0.01` — регуляризация;
-- `bf16=True` — ускорение за счёт mixed precision на A100.
+```bash
+python train.py
+```
 
----
+The supplied configuration uses BF16 and was designed for an NVIDIA A100 environment. Reduce the batch size and disable BF16 when training on unsupported hardware.
 
-## Оптимизация порога
+## Inference
 
-По умолчанию используется argmax, но это приводит к низкому Recall.  
-Поэтому выполняется тюнинг порога:
-- для валидационного множества считаются логиты `logit[1] - logit[0]`;
-- перебирается сетка порогов;
-- выбирается значение, максимизирующее F1-score;
-- оптимальный порог сохраняется в `threshold.json` и применяется на инференсе.
+After producing a complete model directory, run:
 
----
-
-## Инференс
-
-Файл `predict.py`:
-- загружает обученную модель и токенизатор;
-- использует сохранённый порог из `threshold.json`;
-- для каждой строки из `task_data.csv` предсказывает список индексов, где должны стоять пробелы;
-- формирует `submission.csv` с колонкой `predicted_positions`.
-
----
-
-## Среда обучения
-
-Обучение выполнялось на **Google Colab Pro+** с GPU **NVIDIA A100-SXM4-80GB**.  
-- Видеопамять: фактически использовалось 3–5 GB из 80 GB, т.к. ruBERT-tiny относительно маленькая модель.  
-- Время обучения: ≈100-120 минут на 3 эпохи. 
-
----
-
-## Итог
-
-- Построен пайплайн end-to-end: данные → обучение модели → тюнинг порога → инференс → submission.  
-- Использован открытый корпус Russian-PD, обеспечивающий разнообразие текстов.  
-- Оптимизация под A100 позволила ускорить обучение за счёт больших батчей и bf16.  
-- Введён кастомный loss и подбор порога, что улучшает F1 за счёт повышения Recall.  
-- Решение легко воспроизводимо и расширяемо на другие корпуса или языки.
+```bash
+python predict.py
+```
